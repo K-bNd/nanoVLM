@@ -143,6 +143,7 @@ class TrainConfig:
     resume_from_vlm_checkpoint: bool = False  # Indicate if the training should be resumed from a checkpoint of the whole VLM or you want to start from scratch
     train_dataset_path: str = "HuggingFaceM4/FineVisionMax"
     train_dataset_name: tuple[str, ...] = ("default",)
+    exclude_dataset_names: tuple[str, ...] = ()
     stream_dataset: bool = True
     num_workers: int = 4
     shuffle_buffer_size: int = 0  # 0 disables extra buffer shuffling (FineVisionMax is already pre-shuffled)
@@ -215,6 +216,7 @@ def get_preset_configs(preset: str) -> tuple[VLMConfig, TrainConfig]:
         return _make_222m_vlm_config(), _make_222m_6h_train_config(
             train_dataset_path="HuggingFaceM4/the_cauldron",
             train_dataset_name=("all",),  # the_cauldron has 50 named configs (no 'default'); interleaved when streaming
+            exclude_dataset_names=("clevr_math", "okvqa"),  # Broken on HF Hub (bytes=None, stale /fsx/m4/... paths)
             shuffle_buffer_size=512,  # Mix samples across interleaved subsets without holding thousands of images in RAM
         )
 

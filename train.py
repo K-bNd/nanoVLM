@@ -17,6 +17,8 @@ import torch
 import torch.distributed as dist
 import torch.optim as optim
 from datasets import (
+    Image as HFImage,
+    Sequence,
     concatenate_datasets,
     get_dataset_config_names,
     interleave_datasets,
@@ -158,6 +160,22 @@ def _harmonize_streaming_columns(datasets_list):
     return harmonized
 
 
+def _disable_image_decoding(ds):
+    """Defer PIL decoding to VQADataset so missing/corrupt images are skipped cleanly and val RAM stays low."""
+    features = getattr(ds, "features", None)
+    if not features or "images" not in features:
+        return ds
+    img_feat = features["images"]
+    try:
+        if isinstance(img_feat, HFImage):
+            return ds.cast_column("images", HFImage(decode=False))
+        if hasattr(img_feat, "feature") and isinstance(img_feat.feature, HFImage):
+            return ds.cast_column("images", Sequence(HFImage(decode=False)))
+    except Exception:
+        pass
+    return ds
+
+
 def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
     print(f"Getting dataloaders from {train_cfg.train_dataset_path} (streaming={train_cfg.stream_dataset})")
     # Create datasets
@@ -178,6 +196,12 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
 
     if "all" in dataset_names_to_load:
         dataset_names_to_load = get_dataset_config_names(train_cfg.train_dataset_path)
+
+    if train_cfg.exclude_dataset_names:
+        excluded = set(train_cfg.exclude_dataset_names)
+        dataset_names_to_load = [
+            name for name in dataset_names_to_load if name not in excluded
+        ]
 
     # Load and combine all training datasets
     combined_train_data = []
@@ -202,6 +226,7 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                 split="train",
                 streaming=train_cfg.stream_dataset,
             )
+            train_ds = _disable_image_decoding(train_ds)
             if not train_cfg.stream_dataset:
                 train_ds[0]
             combined_train_data.append(train_ds)
@@ -1060,6 +1085,11 @@ def main():
         help="Comma-separated dataset config names (e.g. 'default', 'all', or 'aokvqa,chartqa')",
     )
     parser.add_argument(
+        "--exclude_dataset_names",
+        type=str,
+        help="Comma-separated dataset config names to exclude (e.g. 'clevr_math,okvqa')",
+    )
+    parser.add_argument(
         "--relevance_min_rating",
         type=int,
         help="Minimum relevance rating of images per sample",
@@ -1129,6 +1159,10 @@ def main():
     if args.train_dataset_name is not None:
         train_cfg.train_dataset_name = tuple(
             name.strip() for name in args.train_dataset_name.split(",") if name.strip()
+        )
+    if args.exclude_dataset_names is not None:
+        train_cfg.exclude_dataset_names = tuple(
+            name.strip() for name in args.exclude_dataset_names.split(",") if name.strip()
         )
     if args.relevance_min_rating is not None:
         train_cfg.relevance_min_rating = args.relevance_min_rating

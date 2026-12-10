@@ -1,3 +1,4 @@
+import io
 import unittest
 from PIL import Image
 import torch
@@ -37,6 +38,8 @@ class TestPresetsAndStreaming(unittest.TestCase):
             self.assertEqual(patches_per_side % vlm_cfg.mp_pixel_shuffle_factor, 0)
             expected_tokens = (patches_per_side // vlm_cfg.mp_pixel_shuffle_factor) ** 2
             self.assertEqual(vlm_cfg.mp_image_token_length, expected_tokens)
+            if name == "cauldron_222m_6h":
+                self.assertEqual(train_cfg.exclude_dataset_names, ("clevr_math", "okvqa"))
 
         with self.assertRaises(ValueError):
             get_preset_configs("nonexistent_preset")
@@ -112,6 +115,10 @@ class TestPresetsAndStreaming(unittest.TestCase):
         )
 
         img = Image.new("RGB", (64, 64), color=(128, 64, 32))
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+
         items = [
             # Standard image + ratings (FineVision / FineVisionMax)
             {
@@ -139,6 +146,23 @@ class TestPresetsAndStreaming(unittest.TestCase):
                 "texts": [{"user": "Hi", "assistant": "Hello"}],
                 "source": "bad_source",
             },
+            # Unembedded HF datasets Image(decode=False) row with stale /fsx/m4 path -> skipped cleanly
+            {
+                "images": [
+                    {
+                        "bytes": None,
+                        "path": "/fsx/m4/nonexistent/COCO_train2014_000000427152.jpg",
+                    }
+                ],
+                "texts": [{"user": "Broken path?", "assistant": "Skip."}],
+                "source": "okvqa",
+            },
+            # Embedded bytes with unreachable path -> decodes from bytes cleanly
+            {
+                "images": [{"bytes": png_bytes, "path": "/fsx/m4/ignored.png"}],
+                "texts": [{"user": "Embedded bytes?", "assistant": "Works."}],
+                "source": "cocoqa",
+            },
         ]
 
         ds = VQADataset(items, tokenizer, image_processor, vlm_cfg.mp_image_token_length)
@@ -156,6 +180,13 @@ class TestPresetsAndStreaming(unittest.TestCase):
 
         s2 = ds[2]
         self.assertIsNone(s2)
+
+        s3 = ds[3]
+        self.assertIsNone(s3)
+
+        s4 = ds[4]
+        self.assertIsNotNone(s4)
+        self.assertEqual(len(s4["images"]), 1)
 
     def test_constant_length_dataset_skips_long_samples_and_handles_stream_errors(self):
         vlm_cfg, _ = get_preset_configs("cauldron_222m_6h")
