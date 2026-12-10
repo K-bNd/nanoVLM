@@ -307,13 +307,13 @@ class LanguageModelGroupedQueryAttention(nn.Module):
         # Prepare attention mask for SDPA or manual path
         # attention_mask is (B, T_kv_total_length), 1 for attend, 0 for pad
         additive_attn_mask = None
+        mask_value = -1e4 if q.dtype == torch.float16 else -1e9
         if attention_mask is not None:
             # The current `attention_mask` parameter is assumed to be `[B, total_sequence_length_kv]`
             # Let's make it `[B, 1, 1, T_kv]` for SDPA.
             mask_for_keys = attention_mask[
                 :, :T_kv
             ]  # Ensure mask matches key length [B, T_kv]
-            mask_value = -1e4 if q.dtype == torch.float16 else -1e9
             additive_attn_mask = (
                 1.0 - mask_for_keys.unsqueeze(1).unsqueeze(2).to(q.dtype)
             ) * mask_value
@@ -322,13 +322,28 @@ class LanguageModelGroupedQueryAttention(nn.Module):
         if self.sdpa and x.device.type != "mps":
             # During decode, no additional masking needed as [1, T_kv] is naturally causal
             is_causal = T_curr == T_kv and T_curr > 1
+            if is_causal and additive_attn_mask is not None:
+                # PyTorch SDPA disallows setting both attn_mask and is_causal=True.
+                # Combine causal and padding masks using finite mask_value to avoid NaNs on fully padded rows.
+                causal_mask = torch.triu(
+                    torch.full(
+                        (T_curr, T_kv), mask_value, device=q.device, dtype=q.dtype
+                    ),
+                    diagonal=1,
+                ).view(1, 1, T_curr, T_kv)
+                sdpa_mask = torch.minimum(additive_attn_mask, causal_mask)
+                sdpa_is_causal = False
+            else:
+                sdpa_mask = additive_attn_mask
+                sdpa_is_causal = is_causal
+
             y = torch.nn.functional.scaled_dot_product_attention(
                 q,
                 k_exp,
                 v_exp,
-                attn_mask=additive_attn_mask,
+                attn_mask=sdpa_mask,
                 dropout_p=self.dropout if self.training else 0.0,
-                is_causal=is_causal,
+                is_causal=sdpa_is_causal,
             )
         else:
             # Manual attention implementation
@@ -632,7 +647,11 @@ class LanguageModel(nn.Module):
         cfg.lm_hidden_dim = hf_config.hidden_size
         cfg.lm_inter_dim = hf_config.intermediate_size
         cfg.lm_rms_eps = hf_config.rms_norm_eps
-        cfg.lm_re_base = hf_config.rope_parameters["rope_theta"]
+        rope_theta = getattr(hf_config, "rope_theta", None)
+        if rope_theta is None and getattr(hf_config, "rope_parameters", None):
+            rope_theta = hf_config.rope_parameters.get("rope_theta")
+        if rope_theta is not None:
+            cfg.lm_re_base = rope_theta
         cfg.lm_max_position_embeddings = hf_config.max_position_embeddings
         # We're keeping our own vocab size in cfg, but checking it's larger than original
         if hasattr(cfg, "lm_vocab_size"):

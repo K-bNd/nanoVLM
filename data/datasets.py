@@ -1,3 +1,4 @@
+import io
 import logging
 
 import torch
@@ -32,6 +33,10 @@ class BaseDataset(Dataset):
     def __len__(self):
         return len(self.dataset)
 
+    def set_epoch(self, epoch: int):
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(epoch)
+
     def _get_prefix_len(self):
         random_string_5_letters = "xzyvd"
         random_string_chat_templated = self.tokenizer.apply_chat_template(
@@ -48,16 +53,26 @@ class BaseDataset(Dataset):
 
     def _get_messages(self, item, splitted_image_counts):
         messages = []
-        for index, text in enumerate(item["texts"]):
+        texts = item.get("texts") or []
+        for index, text in enumerate(texts):
+            if not isinstance(text, dict):
+                continue
+            user_text = text.get("user")
+            assistant_text = text.get("assistant")
+            if user_text is None or assistant_text is None:
+                continue
+
             try:
                 if (
                     item.get("relevance_ratings") is not None
+                    and index < len(item["relevance_ratings"])
                     and item["relevance_ratings"][index] is not None
                     and item["relevance_ratings"][index] < self.relevance_min_rating
                 ):
                     continue
                 if (
                     item.get("image_correspondence_ratings") is not None
+                    and index < len(item["image_correspondence_ratings"])
                     and item["image_correspondence_ratings"][index] is not None
                     and item["image_correspondence_ratings"][index]
                     < self.image_correspondence_min_rating
@@ -65,6 +80,7 @@ class BaseDataset(Dataset):
                     continue
                 if (
                     item.get("visual_dependency_ratings") is not None
+                    and index < len(item["visual_dependency_ratings"])
                     and item["visual_dependency_ratings"][index] is not None
                     and item["visual_dependency_ratings"][index]
                     < self.visual_dependency_min_rating
@@ -72,15 +88,18 @@ class BaseDataset(Dataset):
                     continue
                 if (
                     item.get("formatting_ratings") is not None
+                    and index < len(item["formatting_ratings"])
                     and item["formatting_ratings"][index] is not None
                     and item["formatting_ratings"][index] < self.formatting_min_rating
                 ):
                     continue
             except Exception as e:
-                logging.warning(f"Error processing item: {item}, index: {index}: {e}")
+                logging.warning(
+                    f"Error checking ratings for source={item.get('source')}, index={index}: {e}"
+                )
 
-            messages.append({"role": "user", "content": text["user"]})
-            messages.append({"role": "assistant", "content": text["assistant"]})
+            messages.append({"role": "user", "content": str(user_text)})
+            messages.append({"role": "assistant", "content": str(assistant_text)})
 
         if len(messages) == 0:
             return messages
@@ -101,25 +120,39 @@ class BaseDataset(Dataset):
 
         return messages
 
+    def _decode_image(self, image):
+        if isinstance(image, Image.Image):
+            return image
+        if isinstance(image, dict):
+            if image.get("bytes") is not None:
+                return Image.open(io.BytesIO(image["bytes"]))
+            if image.get("path") is not None:
+                return Image.open(image["path"])
+        if isinstance(image, (bytes, bytearray)):
+            return Image.open(io.BytesIO(image))
+        raise ValueError(f"Unsupported image type: {type(image)}")
+
     def _process_images(self, images):
         processed_images = []
         splitted_image_counts = []
         for image in images:
-            if isinstance(image, Image.Image):
-                if image.mode != "RGB":
-                    image = image.convert("RGB")
-                processed_image, splitted_image_count = self.image_processor(image)
-                if (
-                    not hasattr(self.tokenizer, "global_image_token")
-                    and splitted_image_count[0] * splitted_image_count[1]
-                    == len(processed_image) - 1
-                ):
-                    # If the tokenizer doesn't have a global image token, but the processor generated it, remove it
-                    processed_image = processed_image[1:]
-                processed_images.append(processed_image)
-                splitted_image_counts.append(splitted_image_count)
-            else:
-                raise ValueError(f"Error processing image: {image}")
+            if image is None:
+                continue
+            pil_image = self._decode_image(image)
+            if pil_image.width == 0 or pil_image.height == 0:
+                raise ValueError(f"Invalid image dimensions: {pil_image.size}")
+            if pil_image.mode != "RGB":
+                pil_image = pil_image.convert("RGB")
+            processed_image, splitted_image_count = self.image_processor(pil_image)
+            if (
+                not hasattr(self.tokenizer, "global_image_token")
+                and splitted_image_count[0] * splitted_image_count[1]
+                == len(processed_image) - 1
+            ):
+                # If the tokenizer doesn't have a global image token, but the processor generated it, remove it
+                processed_image = processed_image[1:]
+            processed_images.append(processed_image)
+            splitted_image_counts.append(splitted_image_count)
         return processed_images, splitted_image_counts
 
     def _prepare_inputs_and_loss_mask(self, messages):
@@ -165,18 +198,28 @@ class VQADataset(BaseDataset):  # Visual Question Answering Dataset
         return self._process_data(item)
 
     def _process_data(self, item):
-        # Handle images (should be a list)
-        if item["images"] is None:
+        if item is None:
+            return None
+
+        # Handle images (should be a list; may be None or [] for text-only FineVision rows)
+        raw_images = item.get("images")
+        if raw_images is None:
             images_data = []
         else:
-            images_data = item["images"]
-            if not isinstance(images_data, list):
-                images_data = [images_data]
+            images_data = raw_images if isinstance(raw_images, list) else [raw_images]
 
         processed_images = []
         splitted_image_counts = []
         if images_data:  # Only process if there are images
-            processed_images, splitted_image_counts = self._process_images(images_data)
+            try:
+                processed_images, splitted_image_counts = self._process_images(
+                    images_data
+                )
+            except Exception as e:
+                logging.warning(
+                    f"Skipping sample from source={item.get('source')} due to image processing error: {e}"
+                )
+                return None
 
         messages = self._get_messages(item, splitted_image_counts)
 

@@ -141,19 +141,105 @@ class TrainConfig:
     max_sample_length: int = 4096
     compile: bool = False
     resume_from_vlm_checkpoint: bool = False  # Indicate if the training should be resumed from a checkpoint of the whole VLM or you want to start from scratch
-    # train_dataset_path: str = "HuggingFaceM4/FineVisionMax"
-    train_dataset_path: str = "HuggingFaceM4/the_cauldron"
-    train_dataset_name: tuple[str, ...] = (
-        "tqa",
-    )  # ('allava_laion', 'allava_vflan', 'cambrian(filtered)_processed', 'LLaVA_Instruct_150K', 'mmevol', 'sharegpt4o', 'sharegpt4v(coco)', 'sharegpt4v(knowledge)', 'sharegpt4v(llava)', 'sharegpt4v(sam)') # 'vision_flan(filtered)', 'lvis_instruct4v',
+    train_dataset_path: str = "HuggingFaceM4/FineVisionMax"
+    train_dataset_name: tuple[str, ...] = ("default",)
     stream_dataset: bool = True
+    num_workers: int = 4
+    shuffle_buffer_size: int = 0  # 0 disables extra buffer shuffling (FineVisionMax is already pre-shuffled)
+    save_total_limit: Optional[int] = 3  # Keep best + latest N checkpoints to save remote disk space
+    push_to_hub: bool = True
     relevance_min_rating: int = 1
     image_correspondence_min_rating: int = 1
     visual_dependency_min_rating: int = 1
     formatting_min_rating: int = 1
     wandb_entity: str = "kevin-brian-n-diaye"  # Indicate the entity to log to in wandb
     log_wandb: bool = True
-    use_lmms_eval: bool = True  # Use lmms-eval for evaluation
+    use_lmms_eval: bool = False  # Use lmms-eval for evaluation (enable if lmms-eval is installed)
     lmms_eval_tasks: str = "mmstar"  # Pass additional task as one string, seperated by commas without spaces (e.g. 'mmstar,mmmu,ocrbench')
     lmms_eval_limit: Optional[float] = None
     lmms_eval_batch_size: int = 64
+
+
+def _make_222m_vlm_config() -> VLMConfig:
+    """222M nanoVLM (SigLIP-B/16-224 + SmolLM2-135M-Instruct, no image splitting) for ~6h single-H100 training."""
+    return VLMConfig(
+        # Vision backbone: 224px SigLIP-B/16 matches the original blog post (~85M params, ~5x fewer patches than 512px)
+        vit_img_size=224,
+        vit_model_type="google/siglip-base-patch16-224",
+        # Language backbone: SmolLM2-135M-Instruct (~135M params) with ChatML template already trained in
+        lm_hidden_dim=576,
+        lm_inter_dim=1536,
+        lm_n_heads=9,
+        lm_n_kv_heads=3,
+        lm_n_blocks=30,
+        lm_max_length=1024,  # 1024-token packing keeps attention cheap while packing ~4 cauldron samples/seq
+        lm_model_type="HuggingFaceTB/SmolLM2-135M-Instruct",
+        lm_tokenizer="HuggingFaceTB/SmolLM2-135M-Instruct",
+        # Modality projector: 2x2 pixel shuffle compresses 14x14=196 patches -> 49 tokens/image
+        mp_pixel_shuffle_factor=2,
+        mp_image_token_length=49,  # (224 / 16 / 2)^2 = 49 tokens per image
+        # Disable 2048px multi-tile image splitting (1 tile of 224x224 per image -> ~20x less ViT/LM compute)
+        max_img_size=224,
+        resize_to_max_side_len=False,
+    )
+
+
+def _make_222m_6h_train_config(**overrides) -> TrainConfig:
+    """Base ~6h single-H100 training config for the 222M model."""
+    return TrainConfig(
+        lr_mp=2e-3,  # Higher LR for the randomly initialized modality projector (matches blog post)
+        lr_vision_backbone=1e-4,  # Lower LR to gently adapt pretrained SigLIP weights
+        lr_language_backbone=1e-4,  # Lower LR to preserve pretrained SmolLM2 language capabilities
+        val_size=256,  # Small in-memory val split: fast startup, zero disk, quick periodic evals
+        batch_size=16,  # Saturates an 80GB H100 (~12-18GB VRAM); * 8 grad accum = 128 packed seqs (~131k tok/step)
+        eval_interval=1000,  # Evaluate/checkpoint every 1k steps (~10 times total) so eval overhead stays minimal
+        max_training_steps=10000,  # ~1.3B tokens (~3 epochs of the_cauldron, ~5-6h on 1x H100)
+        max_images_per_knapsack=16,  # Caps ViT batch size per packed 1024-token sequence to prevent VRAM spikes
+        max_sample_length=1024,  # Matches lm_max_length so oversized samples are skipped cleanly before packing
+        compile=True,  # torch.compile gives a large throughput boost on H100 for small models
+        **overrides,
+    )
+
+
+PRESET_NAMES: tuple[str, ...] = (
+    "cauldron_222m_6h",
+    "finevision_max_222m_6h",
+    "finevision_max_460m",
+    "finevision_460m",
+)
+
+
+def get_preset_configs(preset: str) -> tuple[VLMConfig, TrainConfig]:
+    """Return a (VLMConfig, TrainConfig) pair for a named training preset."""
+    if preset == "cauldron_222m_6h":
+        return _make_222m_vlm_config(), _make_222m_6h_train_config(
+            train_dataset_path="HuggingFaceM4/the_cauldron",
+            train_dataset_name=("all",),  # the_cauldron has 50 named configs (no 'default'); interleaved when streaming
+            shuffle_buffer_size=512,  # Mix samples across interleaved subsets without holding thousands of images in RAM
+        )
+
+    if preset == "finevision_max_222m_6h":
+        # Inherits TrainConfig defaults: FineVisionMax ('default', already pre-shuffled across 183 sources, 10k shards)
+        return _make_222m_vlm_config(), _make_222m_6h_train_config()
+
+    if preset == "finevision_max_460m":
+        return VLMConfig(), TrainConfig(
+            val_size=512,  # Smaller than default 1000 to keep streaming startup fast and RAM usage low
+            eval_interval=1000,  # Less frequent checkpointing over 40k steps to reduce eval/disk overhead
+            compile=True,  # Speeds up 460M forward/backward on H100
+        )
+
+    if preset == "finevision_460m":
+        return VLMConfig(), TrainConfig(
+            val_size=512,  # Smaller than default 1000 to keep streaming startup fast and RAM usage low
+            eval_interval=1000,  # Less frequent checkpointing over 40k steps to reduce eval/disk overhead
+            compile=True,  # Speeds up 460M forward/backward on H100
+            train_dataset_path="HuggingFaceM4/FineVision",
+            train_dataset_name=("all",),  # FineVision has 185 separate configs; interleaved when streaming
+            shuffle_buffer_size=512,  # Mix samples across interleaved configs while keeping RAM usage modest
+        )
+
+    raise ValueError(
+        f"Unknown preset '{preset}'. Available presets: {', '.join(PRESET_NAMES)}"
+    )
+

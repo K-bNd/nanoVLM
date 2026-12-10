@@ -1,3 +1,4 @@
+import logging
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 import threading
@@ -30,6 +31,7 @@ class ConstantLengthDataset(IterableDataset):
         self.max_images_per_example = max_images_per_example
         self.max_images_per_knapsack = max_images_per_knapsack
         self._sentinel = object()
+        self._error_sentinel = object()
         self._average_length_per_sample = (
             self.dataset.mp_image_token_length + 198
         )  # 198 is the average tokens for the cauldron dataset
@@ -38,6 +40,11 @@ class ConstantLengthDataset(IterableDataset):
         return int(
             len(self.dataset) * self._average_length_per_sample / self.seq_length
         )
+
+    def set_epoch(self, epoch: int):
+        self.epoch = epoch
+        if hasattr(self.dataset, "set_epoch"):
+            self.dataset.set_epoch(epoch)
 
     def __iter__(self) -> Iterator[dict]:
         """
@@ -90,10 +97,12 @@ class ConstantLengthDataset(IterableDataset):
         producer.start()
 
         while True:
-            batch_of_batches = queue.get()
-            if batch_of_batches is self._sentinel:
+            item = queue.get()
+            if item is self._sentinel:
                 break
-            for batch in batch_of_batches:
+            if isinstance(item, tuple) and len(item) == 2 and item[0] is self._error_sentinel:
+                raise item[1]
+            for batch in item:
                 yield batch
 
     def _producer(
@@ -102,82 +111,93 @@ class ConstantLengthDataset(IterableDataset):
         queue: Queue,
     ):
         """Runs in a separate daemon thread and keeps `queue` full."""
-        iterator = make_iterator()
-        more_examples = True
+        max_consecutive_errors = 20
+        try:
+            iterator = make_iterator()
+            more_examples = True
+            consecutive_errors = 0
 
-        while more_examples:
-            # ------------- 1) pull raw samples until we have enough -------- #
-            buffer, buffer_len = [], 0
-            while buffer_len < self.max_length:
-                try:
-                    sample = next(iterator)
-                except StopIteration:
-                    if self.infinite:
-                        iterator = make_iterator()
-                        self.epoch += 1
-                        print(f"Epoch {self.epoch} finished, restarting iterator")
+            while more_examples:
+                # ------------- 1) pull raw samples until we have enough -------- #
+                buffer, buffer_len = [], 0
+                while buffer_len < self.max_length:
+                    try:
+                        sample = next(iterator)
+                        consecutive_errors = 0
+                    except StopIteration:
+                        if self.infinite:
+                            self.epoch += 1
+                            if hasattr(self.dataset, "set_epoch"):
+                                self.dataset.set_epoch(self.epoch)
+                            iterator = make_iterator()
+                            print(f"Epoch {self.epoch} finished, restarting iterator")
+                            continue
+                        else:
+                            more_examples = False
+                            break
+                    except Exception as e:
+                        consecutive_errors += 1
+                        logging.warning(
+                            f"Skipping bad sample in ConstantLengthDataset ({consecutive_errors}/{max_consecutive_errors}): {e}"
+                        )
+                        if consecutive_errors >= max_consecutive_errors:
+                            raise
                         continue
-                    else:
-                        more_examples = False
-                        break
 
-                if sample is None:  # Ratings filtered out the sample
-                    continue
+                    if sample is None:  # Ratings or image errors filtered out the sample
+                        continue
 
-                # Skip samples that exceed the absolute maximum length
-                if len(sample["input_ids"]) >= self.max_sample_length:
-                    continue
-                if len(sample["images"]) > self.max_images_per_example:
-                    continue  # skip samples that exceed the image constraint
+                    # Skip samples that exceed the length or image constraints.
+                    # Note: we must never truncate across image tokens, because sample["images"]
+                    # must match the exact number of <|image|> tokens in input_ids.
+                    max_allowed_len = min(self.max_sample_length, self.seq_length)
+                    if len(sample["input_ids"]) >= max_allowed_len:
+                        continue
+                    if len(sample["images"]) > self.max_images_per_example:
+                        continue  # skip samples that exceed the image constraint
 
-                # Truncate samples that are longer than seq_length to fit in packing
-                # Account for the padding token that will be added below (seq_length - 1)
-                # This preserves data instead of filtering it out entirely
-                if len(sample["input_ids"]) >= self.seq_length:
-                    sample["input_ids"] = sample["input_ids"][:self.seq_length - 1]
-                    sample["labels"] = sample["labels"][:self.seq_length - 1]
-                    sample["attention_mask"] = sample["attention_mask"][:self.seq_length - 1]
+                    sample["input_ids"] = torch.cat(
+                        [
+                            sample["input_ids"],
+                            torch.tensor([self.dataset.tokenizer.pad_token_id]),
+                        ]
+                    )
+                    sample["attention_mask"] = torch.cat(
+                        [sample["attention_mask"], torch.tensor([0])]
+                    )
+                    sample["labels"] = torch.cat([sample["labels"], torch.tensor([-100])])
 
-                sample["input_ids"] = torch.cat(
-                    [
-                        sample["input_ids"],
-                        torch.tensor([self.dataset.tokenizer.pad_token_id]),
-                    ]
+                    buffer.append(sample)
+                    buffer_len += len(sample["input_ids"])
+
+                if not buffer:
+                    break  # nothing left and not infinite
+
+                # ------------- 2) run greedy knapsack & pack groups ------------ #
+                groups = self._balanced_greedy_knapsack(
+                    buffer,
+                    self.seq_length,
+                    delta=5,
+                    max_images_per_knapsack=self.max_images_per_knapsack,
                 )
-                sample["attention_mask"] = torch.cat(
-                    [sample["attention_mask"], torch.tensor([0])]
-                )
-                sample["labels"] = torch.cat([sample["labels"], torch.tensor([-100])])
 
-                buffer.append(sample)
-                buffer_len += len(sample["input_ids"])
+                packed_group = []
+                for g in groups:
+                    packed = self._pack_one_group(g, buffer, self.seq_length)
+                    packed_group.append({
+                        "input_ids":      packed[0],
+                        "labels":         packed[1],
+                        "attention_mask": packed[2],
+                        "images":         packed[3],
+                    })
 
-            if not buffer:
-                break  # nothing left and not infinite
-
-            # ------------- 2) run greedy knapsack & pack groups ------------ #
-            groups = self._balanced_greedy_knapsack(
-                buffer,
-                self.seq_length,
-                delta=5,
-                max_images_per_knapsack=self.max_images_per_knapsack,
-            )
-
-            packed_group = []
-            for g in groups:
-                packed = self._pack_one_group(g, buffer, self.seq_length)
-                packed_group.append({
-                    "input_ids":      packed[0],
-                    "labels":         packed[1],
-                    "attention_mask": packed[2],
-                    "images":         packed[3],
-                })
-
-            if packed_group:
-                queue.put(packed_group)
-
-        # finished → unblock consumer
-        queue.put(self._sentinel)
+                if packed_group:
+                    queue.put(packed_group)
+        except BaseException as exc:
+            queue.put((self._error_sentinel, exc))
+        finally:
+            # Always unblock consumer even if producer exits due to an error
+            queue.put(self._sentinel)
 
     def _balanced_greedy_knapsack(
         self, buffer, L, delta=0, max_images_per_knapsack=None

@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import time
 from dataclasses import asdict
@@ -18,9 +19,11 @@ import torch.optim as optim
 from datasets import (
     concatenate_datasets,
     get_dataset_config_names,
+    interleave_datasets,
     load_dataset,
     load_from_disk,
 )
+from datasets.distributed import split_dataset_by_node
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
@@ -29,6 +32,8 @@ import wandb
 torch.manual_seed(0)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(0)
+    if torch.cuda.get_device_capability()[0] >= 8:
+        torch.set_float32_matmul_precision("high")
 
 PG_CPU = None
 
@@ -37,8 +42,7 @@ from data.collators import VQACollator
 from data.data_utils import synchronized_dataloader_step
 from data.datasets import VQADataset
 from data.processors import get_image_processor, get_tokenizer
-from evaluation import cli_evaluate
-from models.config import TrainConfig, VLMConfig
+from models.config import PRESET_NAMES, TrainConfig, VLMConfig, get_preset_configs
 from models.vision_language_model import VisionLanguageModel
 
 # Otherwise, the tokenizer will throw a warning
@@ -133,8 +137,29 @@ def get_run_name(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
     return f"nanoVLM_{vit}_{mp}_{llm}_{num_gpus}_{batch_size}_{max_training_steps}_{learning_rate}_{date}"
 
 
+def _harmonize_streaming_columns(datasets_list):
+    """Keep only common columns across streaming datasets so interleaving doesn't hit schema mismatches."""
+    if len(datasets_list) <= 1:
+        return datasets_list
+    column_sets = [
+        set(ds.column_names) for ds in datasets_list if getattr(ds, "column_names", None)
+    ]
+    if len(column_sets) != len(datasets_list):
+        return datasets_list
+    common_cols = set.intersection(*column_sets)
+    if not common_cols:
+        return datasets_list
+    harmonized = []
+    for ds in datasets_list:
+        extra_cols = [c for c in ds.column_names if c not in common_cols]
+        if extra_cols:
+            ds = ds.remove_columns(extra_cols)
+        harmonized.append(ds)
+    return harmonized
+
+
 def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
-    print(f"Getting dataloaders from {train_cfg.train_dataset_path}")
+    print(f"Getting dataloaders from {train_cfg.train_dataset_path} (streaming={train_cfg.stream_dataset})")
     # Create datasets
     image_processor = get_image_processor(
         vlm_cfg.max_img_size, vlm_cfg.vit_img_size, vlm_cfg.resize_to_max_side_len
@@ -158,7 +183,8 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
     combined_train_data = []
 
     for dataset_name in dataset_names_to_load:
-        print(f"Loading dataset: {dataset_name}")
+        if is_master():
+            print(f"Loading dataset: {dataset_name}")
         if "shard_" in dataset_name:
             try:
                 train_ds = load_from_disk(dataset_name)
@@ -173,13 +199,11 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             train_ds = load_dataset(
                 train_cfg.train_dataset_path,
                 dataset_name,
+                split="train",
                 streaming=train_cfg.stream_dataset,
-                # on_bad_files="warn",
-            )["train"]
-            if train_cfg.stream_dataset:
-                next(iter(train_ds))  # Check if the dataset is loaded correctly
-            else:
-                train_ds[0]  # Check if the dataset is loaded correctly
+            )
+            if not train_cfg.stream_dataset:
+                train_ds[0]
             combined_train_data.append(train_ds)
         except Exception as e:
             if is_master():
@@ -193,24 +217,48 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             "No valid datasets were loaded. Please check your dataset path and configurations."
         )
 
-    train_ds = concatenate_datasets(combined_train_data)
+    if len(combined_train_data) == 1:
+        train_ds = combined_train_data[0]
+    elif train_cfg.stream_dataset:
+        # Interleave streaming subsets so validation and training see a balanced mixture
+        # instead of exhausting subset 0 before ever seeing subset 1.
+        combined_train_data = _harmonize_streaming_columns(combined_train_data)
+        train_ds = interleave_datasets(
+            combined_train_data,
+            seed=0,
+            stopping_strategy="all_exhausted",
+        )
+    else:
+        train_ds = concatenate_datasets(combined_train_data)
 
     if not train_cfg.stream_dataset:
         train_ds = train_ds.shuffle(
             seed=0
         )  # Shuffle the training dataset, so train and val get equal contributions from all concatenated datasets
 
-    if is_dist():  # We need to shard the dataset in DDP since we are using an iterable dataset instead of the distributed sampler
-        train_ds = train_ds.shard(num_shards=get_world_size(), index=get_rank())
+    if is_dist():  # Shard across DDP ranks
+        if train_cfg.stream_dataset:
+            train_ds = split_dataset_by_node(
+                train_ds, rank=get_rank(), world_size=get_world_size()
+            )
+        else:
+            train_ds = train_ds.shard(num_shards=get_world_size(), index=get_rank())
 
-    # train_ds = train_ds.shuffle(buffer_size=10000, seed=0) # Shuffle the training dataset, so train and val get equal contributions from all concatenated datasets
+    if train_cfg.stream_dataset and train_cfg.shuffle_buffer_size > 0:
+        train_ds = train_ds.shuffle(
+            seed=0, buffer_size=train_cfg.shuffle_buffer_size
+        )
 
     val_size = int(train_cfg.val_size / get_world_size())
-    print(f"Val size per GPU: {val_size}")
+    if is_master():
+        print(f"Val size per GPU: {val_size}")
 
     if train_cfg.stream_dataset:
-        val_ds = train_ds.take(val_size)
-        train_ds = train_ds.skip(val_size)
+        # Materialize the small validation split once in RAM so we use zero disk space
+        # and don't re-stream val examples from HF Hub on every evaluation step.
+        val_ds = list(train_ds.take(val_size)) if val_size > 0 else []
+        if val_size > 0:
+            train_ds = train_ds.skip(val_size)
     else:
         val_ds = train_ds.select(range(val_size))
         train_ds = train_ds.select(range(val_size, len(train_ds)))
@@ -253,7 +301,7 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
         max_sample_length=train_cfg.max_sample_length,
         seq_length=vlm_cfg.lm_max_length,
         num_of_sequences=train_cfg.batch_size * 4,
-        queue_size=8,
+        queue_size=4,
         max_images_per_example=train_cfg.max_images_per_example,
         max_images_per_knapsack=train_cfg.max_images_per_knapsack,
     )
@@ -264,14 +312,35 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
     g = torch.Generator()
     g.manual_seed(0)
 
-    # Create dataloaders
+    # For streaming IterableDatasets, PyTorch DataLoader workers split by num_shards.
+    # Capping num_workers to num_shards avoids idle/broken workers on small-shard streams,
+    # while allowing full parallelism on sharded datasets like FineVisionMax (10,000 shards).
+    if train_cfg.stream_dataset:
+        num_shards = getattr(train_ds, "num_shards", 1) or 1
+        train_num_workers = min(train_cfg.num_workers, num_shards)
+        val_num_workers = 0  # val_ds is already materialized in RAM
+    else:
+        train_num_workers = train_cfg.num_workers
+        val_num_workers = 1 if train_cfg.num_workers > 0 else 0
+
+    if is_master():
+        print(
+            f"DataLoader workers: train={train_num_workers}, val={val_num_workers}"
+            + (
+                f" (stream num_shards={getattr(train_ds, 'num_shards', 'N/A')})"
+                if train_cfg.stream_dataset
+                else ""
+            )
+        )
+
+    use_pin_memory = torch.cuda.is_available()
 
     train_loader = DataLoader(
         train_dataset,
         batch_size=train_cfg.batch_size,  # =per device BS in DDP
         collate_fn=vqa_collator,
-        num_workers=3,
-        pin_memory=True,
+        num_workers=train_num_workers,
+        pin_memory=use_pin_memory,
         persistent_workers=False,
         drop_last=True,
         worker_init_fn=seed_worker,
@@ -282,21 +351,16 @@ def get_dataloaders(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
         val_dataset,
         batch_size=train_cfg.batch_size,
         collate_fn=vqa_collator,
-        num_workers=1,
-        pin_memory=True,
+        num_workers=val_num_workers,
+        pin_memory=use_pin_memory,
         persistent_workers=False,
         drop_last=True,
         worker_init_fn=seed_worker,
         generator=g,
     )
 
-    # Warmup dataloaders to kickstart worker processes
-    print("Warming up dataloaders...")
     iter_train_loader = iter(train_loader)
     iter_val_loader = iter(val_loader)
-    next(iter_train_loader)
-    next(iter_val_loader)
-    print("Warmup complete.")
 
     return train_loader, val_loader, iter_train_loader, iter_val_loader
 
@@ -429,6 +493,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
     epoch_times = []
     best_val_loss = float("inf")
     best_model_path = None
+    saved_checkpoints = []
     logged_eval_steps = set()
     global_step = 0
     epoch = 0
@@ -448,6 +513,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
         model.train()
         total_train_loss = 0
         total_tokens_processed = 0
+        num_batches = 0
         optimizer.zero_grad()
         data_load_start = time.time()
 
@@ -537,6 +603,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             if train_cfg.gradient_accumulation_steps > 1:
                 batch_loss = batch_loss * train_cfg.gradient_accumulation_steps
             total_train_loss += batch_loss
+            num_batches += 1
 
             num_tokens = torch.sum(
                 attention_mask
@@ -566,7 +633,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             ):
                 print("Starting evaluation")
                 model.eval()
-                if device == "cuda":
+                if device.type == "cuda":
                     torch.cuda.empty_cache()
                 with torch.no_grad():
                     total_val_loss = 0
@@ -610,12 +677,17 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                         save_model = (
                             model.module if is_dist() else model
                         )  # unwrap the model for saving if DDP
+                        if hasattr(save_model, "_orig_mod"):
+                            save_model = save_model._orig_mod
                         save_model.save_pretrained(save_directory=checkpoint_path_step)
+                        saved_checkpoints.append(checkpoint_path_step)
 
                         if (
                             train_cfg.use_lmms_eval
                             and global_step % (train_cfg.eval_interval * 2) == 0
                         ):
+                            from evaluation import cli_evaluate
+
                             # During your validation loop
                             args = argparse.Namespace(
                                 model=checkpoint_path_step,
@@ -648,6 +720,24 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                         best_val_loss = avg_val_loss
                         if is_master():
                             best_model_path = checkpoint_path_step
+
+                    if (
+                        is_master()
+                        and train_cfg.save_total_limit is not None
+                        and train_cfg.save_total_limit > 0
+                    ):
+                        while len(saved_checkpoints) > train_cfg.save_total_limit:
+                            oldest = saved_checkpoints[0]
+                            if oldest == best_model_path:
+                                # Keep best checkpoint; try deleting the next oldest instead
+                                if len(saved_checkpoints) > train_cfg.save_total_limit + 1:
+                                    to_remove = saved_checkpoints.pop(1)
+                                    shutil.rmtree(to_remove, ignore_errors=True)
+                                else:
+                                    break
+                            else:
+                                saved_checkpoints.pop(0)
+                                shutil.rmtree(oldest, ignore_errors=True)
 
                     if is_master():
                         print(
@@ -799,8 +889,10 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                     break
             data_load_start = time.time()
 
+        if hasattr(train_loader.dataset, "set_epoch"):
+            train_loader.dataset.set_epoch(epoch)
         iter_train_loader = iter(train_loader)
-        avg_train_loss = total_train_loss / i
+        avg_train_loss = total_train_loss / num_batches if num_batches > 0 else 0.0
         # gather average batch loss from all ranks if DDP
         avg_train_loss = (
             mean(dist_gather(avg_train_loss)) if is_dist() else avg_train_loss
@@ -816,7 +908,9 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             if is_dist()
             else total_tokens_processed
         )
-        epoch_tokens_per_second = total_tokens_processed / epoch_duration
+        epoch_tokens_per_second = (
+            total_tokens_processed / epoch_duration if epoch_duration > 0 else 0.0
+        )
 
         if is_master():
             if train_cfg.log_wandb:
@@ -834,7 +928,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
 
     # Summary Statistics
     if is_master():
-        avg_epoch_time = sum(epoch_times) / len(epoch_times)
+        avg_epoch_time = sum(epoch_times) / len(epoch_times) if epoch_times else 0.0
         total_training_time = sum(epoch_times)
         batch_size = int(
             train_cfg.batch_size
@@ -842,12 +936,16 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             * train_cfg.gradient_accumulation_steps
         )
         total_samples_processed = batch_size * global_step
-        avg_time_per_sample = total_training_time / total_samples_processed
+        avg_time_per_sample = (
+            total_training_time / total_samples_processed
+            if total_samples_processed > 0
+            else 0.0
+        )
         print(f"Average time per epoch: {avg_epoch_time:.2f}s")
         print(f"Average time per sample: {avg_time_per_sample:.4f}s")
 
-        # Push the best model to the hub (Please set your user name in the config!)
-        if vlm_cfg.hf_repo_name is not None and best_model_path:
+        # Push the best model to the hub when explicitly enabled
+        if train_cfg.push_to_hub and vlm_cfg.hf_repo_name is not None and best_model_path:
             print(
                 f"Training complete. Pushing best model from {best_model_path} to Hugging Face Hub..."
             )
@@ -864,6 +962,13 @@ def main():
     global PG_CPU
     parser = argparse.ArgumentParser()
     parser.add_argument(
+        "--preset",
+        type=str,
+        choices=PRESET_NAMES,
+        default=None,
+        help=f"Named training preset ({', '.join(PRESET_NAMES)})",
+    )
+    parser.add_argument(
         "--lr_mp", type=float, help="Learning rate for the mapping network"
     )
     parser.add_argument(
@@ -875,24 +980,85 @@ def main():
         help="Learning rate for the language backbone",
     )
     parser.add_argument(
+        "--batch_size", type=int, help="Per-device batch size"
+    )
+    parser.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        help="Gradient accumulation steps",
+    )
+    parser.add_argument(
+        "--max_training_steps", type=int, help="Maximum optimizer update steps"
+    )
+    parser.add_argument(
+        "--val_size", type=int, help="Total validation samples across all GPUs"
+    )
+    parser.add_argument(
+        "--eval_interval", type=int, help="Steps between validation & checkpointing"
+    )
+    parser.add_argument(
+        "--num_workers", type=int, help="Number of DataLoader workers"
+    )
+    parser.add_argument(
+        "--shuffle_buffer_size",
+        type=int,
+        help="Shuffle buffer size for streaming datasets (0 disables)",
+    )
+    parser.add_argument(
+        "--save_total_limit",
+        type=int,
+        help="Max checkpoints to keep on disk (best + latest)",
+    )
+    parser.add_argument(
         "--vlm_checkpoint_path",
         type=str,
         help="Path to the VLM checkpoint for loading or saving",
     )
     parser.add_argument(
-        "--compile", type=bool, help="Use torch.compile to optimize the model"
+        "--compile",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use torch.compile to optimize the model",
     )
-    parser.add_argument("--log_wandb", type=bool, help="Log to wandb")
     parser.add_argument(
-        "--resume_from_vlm_checkpoint",
-        type=bool,
-        default=False,
-        help="Resume training from VLM checkpoint specified by vlm_checkpoint_path (or default if not provided)",
+        "--stream_dataset",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Stream dataset directly from Hugging Face Hub without local disk storage",
+    )
+    parser.add_argument(
+        "--log_wandb",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Log metrics to Weights & Biases",
     )
     parser.add_argument(
         "--no_log_wandb", action="store_true", help="Do not log to wandb"
     )
+    parser.add_argument(
+        "--use_lmms_eval",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run lmms-eval during training checkpoints",
+    )
+    parser.add_argument(
+        "--push_to_hub",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Push the best model checkpoint to Hugging Face Hub after training",
+    )
+    parser.add_argument(
+        "--resume_from_vlm_checkpoint",
+        action="store_true",
+        default=False,
+        help="Resume training from VLM checkpoint specified by vlm_checkpoint_path",
+    )
     parser.add_argument("--train_dataset_path", type=str, help="Train dataset path")
+    parser.add_argument(
+        "--train_dataset_name",
+        type=str,
+        help="Comma-separated dataset config names (e.g. 'default', 'all', or 'aokvqa,chartqa')",
+    )
     parser.add_argument(
         "--relevance_min_rating",
         type=int,
@@ -916,8 +1082,11 @@ def main():
 
     args = parser.parse_args()
 
-    vlm_cfg = VLMConfig()
-    train_cfg = TrainConfig()
+    if args.preset is not None:
+        vlm_cfg, train_cfg = get_preset_configs(args.preset)
+    else:
+        vlm_cfg = VLMConfig()
+        train_cfg = TrainConfig()
 
     if args.lr_mp is not None:
         train_cfg.lr_mp = args.lr_mp
@@ -925,14 +1094,42 @@ def main():
         train_cfg.lr_vision_backbone = args.lr_vision_backbone
     if args.lr_language_backbone is not None:
         train_cfg.lr_language_backbone = args.lr_language_backbone
+    if args.batch_size is not None:
+        train_cfg.batch_size = args.batch_size
+    if args.gradient_accumulation_steps is not None:
+        train_cfg.gradient_accumulation_steps = args.gradient_accumulation_steps
+    if args.max_training_steps is not None:
+        train_cfg.max_training_steps = args.max_training_steps
+    if args.val_size is not None:
+        train_cfg.val_size = args.val_size
+    if args.eval_interval is not None:
+        train_cfg.eval_interval = args.eval_interval
+    if args.num_workers is not None:
+        train_cfg.num_workers = args.num_workers
+    if args.shuffle_buffer_size is not None:
+        train_cfg.shuffle_buffer_size = args.shuffle_buffer_size
+    if args.save_total_limit is not None:
+        train_cfg.save_total_limit = args.save_total_limit
     if args.vlm_checkpoint_path is not None:
         vlm_cfg.vlm_checkpoint_path = args.vlm_checkpoint_path
     if args.compile is not None:
         train_cfg.compile = args.compile
+    if args.stream_dataset is not None:
+        train_cfg.stream_dataset = args.stream_dataset
+    if args.log_wandb is not None:
+        train_cfg.log_wandb = args.log_wandb
     if args.no_log_wandb is True:
         train_cfg.log_wandb = False
+    if args.use_lmms_eval is not None:
+        train_cfg.use_lmms_eval = args.use_lmms_eval
+    if args.push_to_hub is not None:
+        train_cfg.push_to_hub = args.push_to_hub
     if args.train_dataset_path is not None:
         train_cfg.train_dataset_path = args.train_dataset_path
+    if args.train_dataset_name is not None:
+        train_cfg.train_dataset_name = tuple(
+            name.strip() for name in args.train_dataset_name.split(",") if name.strip()
+        )
     if args.relevance_min_rating is not None:
         train_cfg.relevance_min_rating = args.relevance_min_rating
     if args.image_correspondence_min_rating is not None:
