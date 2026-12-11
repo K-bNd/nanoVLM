@@ -1,7 +1,7 @@
 import json
 import os
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from typing import Optional
 
 
@@ -219,9 +219,11 @@ class VisionLanguageModel(nn.Module):
                 repo_id=repo_id_or_path, filename="model.safetensors", revision=revision
             )
 
-        # Load config
+        # Load config (ignore unknown legacy keys such as lm_eos_token_id from older checkpoints)
         with open(config_path, "r") as f:
-            cfg = VLMConfig(**json.load(f))
+            raw_cfg = json.load(f)
+        valid_fields = {field.name for field in fields(VLMConfig)}
+        cfg = VLMConfig(**{k: v for k, v in raw_cfg.items() if k in valid_fields})
 
         # Initialize model without loading the backbone
         model = cls(cfg, load_backbone=False)
