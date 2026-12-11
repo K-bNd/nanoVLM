@@ -651,10 +651,13 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
             accumulated_stats["post_process_time"].append(post_process_time)
             accumulated_stats["images_per_sample"].extend(images_per_sample)
 
+            is_last_step = is_update_step and (
+                global_step + 1 >= train_cfg.max_training_steps
+            )
             if (
                 train_cfg.eval_in_epochs
-                and global_step % train_cfg.eval_interval == 0
                 and is_update_step
+                and (global_step % train_cfg.eval_interval == 0 or is_last_step)
             ):
                 print("Starting evaluation")
                 model.eval()
@@ -709,22 +712,26 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
 
                         if (
                             train_cfg.use_lmms_eval
-                            and global_step % (train_cfg.eval_interval * 2) == 0
+                            and (
+                                global_step % (train_cfg.eval_interval * 2) == 0
+                                or is_last_step
+                            )
                         ):
                             from evaluation import cli_evaluate
 
                             # During your validation loop
-                            args = argparse.Namespace(
+                            eval_args = argparse.Namespace(
                                 model=checkpoint_path_step,
                                 tasks=train_cfg.lmms_eval_tasks,
                                 batch_size=train_cfg.lmms_eval_batch_size,
+                                limit=train_cfg.lmms_eval_limit,
                             )
                             cmd = f"sbatch eval.slurm {checkpoint_path_step} {global_step} {run_name} {train_cfg.lmms_eval_limit} {train_cfg.lmms_eval_tasks} {train_cfg.lmms_eval_batch_size}"
                             if train_cfg.use_slurm:
                                 print(f"Submitting evaluation job: {cmd}")
                                 subprocess.run(cmd, shell=True)
                             else:
-                                results = cli_evaluate(args)
+                                results = cli_evaluate(args=eval_args)
                                 print(f"Evaluation results: {results}")
                                 if train_cfg.log_wandb and results:
                                     eval_tasks = [t.strip() for t in train_cfg.lmms_eval_tasks.split(",")]
@@ -1067,6 +1074,21 @@ def main():
         help="Run lmms-eval during training checkpoints",
     )
     parser.add_argument(
+        "--lmms_eval_tasks",
+        type=str,
+        help="Comma-separated lmms-eval task names (e.g. 'mmstar,mmmu,ocrbench')",
+    )
+    parser.add_argument(
+        "--lmms_eval_limit",
+        type=float,
+        help="Limit number (or fraction < 1) of examples per lmms-eval task",
+    )
+    parser.add_argument(
+        "--lmms_eval_batch_size",
+        type=int,
+        help="Batch size for lmms-eval",
+    )
+    parser.add_argument(
         "--push_to_hub",
         action=argparse.BooleanOptionalAction,
         default=None,
@@ -1152,6 +1174,12 @@ def main():
         train_cfg.log_wandb = False
     if args.use_lmms_eval is not None:
         train_cfg.use_lmms_eval = args.use_lmms_eval
+    if args.lmms_eval_tasks is not None:
+        train_cfg.lmms_eval_tasks = args.lmms_eval_tasks
+    if args.lmms_eval_limit is not None:
+        train_cfg.lmms_eval_limit = args.lmms_eval_limit
+    if args.lmms_eval_batch_size is not None:
+        train_cfg.lmms_eval_batch_size = args.lmms_eval_batch_size
     if args.push_to_hub is not None:
         train_cfg.push_to_hub = args.push_to_hub
     if args.train_dataset_path is not None:

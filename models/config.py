@@ -155,7 +155,7 @@ class TrainConfig:
     formatting_min_rating: int = 1
     wandb_entity: str = "kevin-brian-n-diaye"  # Indicate the entity to log to in wandb
     log_wandb: bool = True
-    use_lmms_eval: bool = False  # Use lmms-eval for evaluation (enable if lmms-eval is installed)
+    use_lmms_eval: bool = True  # Use lmms-eval for evaluation
     lmms_eval_tasks: str = "mmstar"  # Pass additional task as one string, seperated by commas without spaces (e.g. 'mmstar,mmmu,ocrbench')
     lmms_eval_limit: Optional[float] = None
     lmms_eval_batch_size: int = 64

@@ -86,7 +86,7 @@ def _handle_non_serializable(o):
         return str(o)
 
 
-def parse_eval_args() -> argparse.Namespace:
+def parse_eval_args(arg_list: Union[list[str], None] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--config", default="", help="Path to a yaml file specifying all eval arguments, will ignore cli arguments if specified")
     parser.add_argument("--model", default="hf", help="Name of model e.g. `hf`")
@@ -280,11 +280,11 @@ def parse_eval_args() -> argparse.Namespace:
     parser.add_argument("--eval_tasks", type=str, nargs='+', default=None, help="List of evaluation tasks to run.")
     parser.add_argument("--eval_results_dir", default="eval_results", help="Directory for evaluation results")
     parser.add_argument("--force", action="store_true", help="Force re-run evaluations, ignoring existing results")
-    args = parser.parse_args()
+    args = parser.parse_args(arg_list)
     return args
     
 def cli_evaluate(args: Union[argparse.Namespace, None] = None) -> list:
-    default_args = parse_eval_args()
+    default_args = parse_eval_args([] if args is not None else None)
 
     if args is None and len(sys.argv) == 1:
         print("┌───────────────────────────────────────────────────────────────────────────────┐")

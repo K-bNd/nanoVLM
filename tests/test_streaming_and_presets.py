@@ -1,5 +1,10 @@
+import importlib
+import importlib.util
 import io
+import sys
+import types
 import unittest
+from unittest.mock import patch
 from PIL import Image
 import torch
 
@@ -33,6 +38,9 @@ class TestPresetsAndStreaming(unittest.TestCase):
             vlm_cfg, train_cfg = get_preset_configs(name)
             self.assertIsInstance(vlm_cfg, VLMConfig)
             self.assertTrue(train_cfg.stream_dataset)
+            self.assertTrue(train_cfg.eval_in_epochs)
+            self.assertTrue(train_cfg.use_lmms_eval)
+            self.assertTrue(bool(train_cfg.lmms_eval_tasks))
             # Check pixel shuffle math: (vit_img_size / vit_patch_size / mp_pixel_shuffle_factor)^2 == mp_image_token_length
             patches_per_side = vlm_cfg.vit_img_size // vlm_cfg.vit_patch_size
             self.assertEqual(patches_per_side % vlm_cfg.mp_pixel_shuffle_factor, 0)
@@ -43,6 +51,69 @@ class TestPresetsAndStreaming(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             get_preset_configs("nonexistent_preset")
+
+    def test_parse_eval_args_ignores_train_cli_argv_when_passed_empty_list(self):
+        stubs = {}
+        if importlib.util.find_spec("accelerate") is None:
+            accel = types.ModuleType("accelerate")
+            accel.Accelerator = object
+            accel_utils = types.ModuleType("accelerate.utils")
+            accel_utils.InitProcessGroupKwargs = object
+            stubs["accelerate"] = accel
+            stubs["accelerate.utils"] = accel_utils
+        if importlib.util.find_spec("loguru") is None:
+            loguru = types.ModuleType("loguru")
+            loguru.logger = object()
+            stubs["loguru"] = loguru
+        if importlib.util.find_spec("lmms_eval") is None:
+            lmms_eval = types.ModuleType("lmms_eval")
+            evaluator = types.ModuleType("lmms_eval.evaluator")
+            evaluator.request_caching_arg_to_dict = lambda *a, **kw: {}
+            utils = types.ModuleType("lmms_eval.utils")
+            utils.handle_non_serializable = lambda x: x
+            utils.make_table = lambda *a, **kw: ""
+            utils.simple_parse_args_string = lambda *a, **kw: {}
+            api = types.ModuleType("lmms_eval.api")
+            api_reg = types.ModuleType("lmms_eval.api.registry")
+            api_reg.ALL_TASKS = []
+            api_model = types.ModuleType("lmms_eval.api.model")
+            api_model.lmms = object
+            api_inst = types.ModuleType("lmms_eval.api.instance")
+            api_inst.Instance = object
+            loggers = types.ModuleType("lmms_eval.loggers")
+            loggers.EvaluationTracker = object
+            loggers.WandbLogger = object
+            tasks = types.ModuleType("lmms_eval.tasks")
+            tasks.TaskManager = object
+            lmms_eval.evaluator = evaluator
+            lmms_eval.utils = utils
+            stubs.update(
+                {
+                    "lmms_eval": lmms_eval,
+                    "lmms_eval.evaluator": evaluator,
+                    "lmms_eval.utils": utils,
+                    "lmms_eval.api": api,
+                    "lmms_eval.api.registry": api_reg,
+                    "lmms_eval.api.model": api_model,
+                    "lmms_eval.api.instance": api_inst,
+                    "lmms_eval.loggers": loggers,
+                    "lmms_eval.tasks": tasks,
+                }
+            )
+
+        with patch.dict(sys.modules, stubs):
+            evaluation = importlib.import_module("evaluation")
+            with patch.object(sys, "argv", ["train.py", "--preset", "cauldron_222m_6h"]):
+                eval_args = evaluation.parse_eval_args([])
+                self.assertEqual(eval_args.model, "hf")
+                self.assertIsNone(eval_args.tasks)
+                self.assertEqual(eval_args.batch_size, 128)
+                self.assertIsNone(eval_args.limit)
+                with self.assertRaises(SystemExit):
+                    evaluation.parse_eval_args()
+            if stubs:
+                sys.modules.pop("evaluation", None)
+                sys.modules.pop("eval.lmms_eval_wrapper", None)
 
     def test_sdpa_forward_backward_with_padding_mask(self):
         """Regression test: SDPA must work with attention_mask (left-padded + packed) without RuntimeError or NaNs."""
