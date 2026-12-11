@@ -30,6 +30,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 
 import wandb
+from tqdm import tqdm
 
 torch.manual_seed(0)
 if torch.cuda.is_available():
@@ -532,6 +533,14 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
         "images_per_sample": [],
     }
 
+    print("Starting training loop")
+    pbar = tqdm(
+        total=train_cfg.max_training_steps,
+        desc="Training",
+        disable=not is_master(),
+        dynamic_ncols=True,
+    )
+
     while global_step < train_cfg.max_training_steps:
         epoch += 1
         epoch_start_time = time.time()
@@ -542,7 +551,6 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
         optimizer.zero_grad()
         data_load_start = time.time()
 
-        print("Starting training loop")
         for i, batch in enumerate(
             synchronized_dataloader_step(iter_train_loader, is_dist())
         ):
@@ -659,7 +667,8 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                 and is_update_step
                 and (global_step % train_cfg.eval_interval == 0 or is_last_step)
             ):
-                print("Starting evaluation")
+                if is_master():
+                    tqdm.write("Starting evaluation")
                 model.eval()
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
@@ -670,7 +679,8 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                         iter_val_loader, is_dist()
                     ):
                         if val_batches > 64:
-                            print(f"Evaluated {val_batches} batches")
+                            if is_master():
+                                tqdm.write(f"Evaluated {val_batches} batches")
                             break
                         images = batch["images"]
                         input_ids = batch["input_ids"].to(device)
@@ -728,11 +738,11 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                             )
                             cmd = f"sbatch eval.slurm {checkpoint_path_step} {global_step} {run_name} {train_cfg.lmms_eval_limit} {train_cfg.lmms_eval_tasks} {train_cfg.lmms_eval_batch_size}"
                             if train_cfg.use_slurm:
-                                print(f"Submitting evaluation job: {cmd}")
+                                tqdm.write(f"Submitting evaluation job: {cmd}")
                                 subprocess.run(cmd, shell=True)
                             else:
                                 results = cli_evaluate(args=eval_args)
-                                print(f"Evaluation results: {results}")
+                                tqdm.write(f"Evaluation results: {results}")
                                 if train_cfg.log_wandb and results:
                                     eval_tasks = [t.strip() for t in train_cfg.lmms_eval_tasks.split(",")]
                                     for result in results:
@@ -772,7 +782,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                                 shutil.rmtree(oldest, ignore_errors=True)
 
                     if is_master():
-                        print(
+                        tqdm.write(
                             f"Step: {global_step}, Val Loss: {avg_val_loss:.4f}, Tokens/s: {tokens_per_second:.2f}"
                         )
                         if train_cfg.log_wandb:
@@ -870,7 +880,7 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                                             "global_step"
                                         ]
                                         if logged_results_count > 0:
-                                            print(
+                                            tqdm.write(
                                                 f"Logging more than one lmms-eval result for step {global_step}, try to avoid this."
                                             )
                                         run.log(
@@ -878,13 +888,13 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                                             step=global_step + logged_results_count,
                                         )
                                         logged_results_count += 1
-                                        print(
+                                        tqdm.write(
                                             f"Logged lmms-eval results from step {eval_data['global_step']}"
                                         )
 
                                     logged_eval_steps.add(step)
                             except (ValueError, KeyError, json.JSONDecodeError) as e:
-                                print(
+                                tqdm.write(
                                     f"Warning: Could not process eval result file {result_file}. Error: {e}"
                                 )
                                 continue
@@ -916,6 +926,18 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                     )
 
             if is_update_step:
+                pbar.set_postfix(
+                    epoch=epoch,
+                    loss=f"{batch_loss_gathered:.4f}",
+                    lr=(
+                        f"{optimizer.param_groups[0]['lr']:.2e}"
+                        if optimizer.param_groups
+                        else "0"
+                    ),
+                    tok_s=f"{tokens_per_second:.0f}",
+                    refresh=False,
+                )
+                pbar.update(1)
                 global_step += 1
                 if global_step >= train_cfg.max_training_steps:
                     break
@@ -954,9 +976,11 @@ def train(train_cfg: TrainConfig, vlm_cfg: VLMConfig):
                     }
                 )
 
-            print(
+            tqdm.write(
                 f"Epoch: {epoch}, Step: {global_step}/{train_cfg.max_training_steps}, Train Loss: {avg_train_loss:.4f} | Time: {epoch_duration:.2f}s | T/s: {epoch_tokens_per_second:.2f}"
             )
+
+    pbar.close()
 
     # Summary Statistics
     if is_master():
